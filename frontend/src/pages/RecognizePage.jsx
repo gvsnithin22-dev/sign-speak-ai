@@ -672,9 +672,19 @@ export default function RecognizePage() {
 
   const startCamera = async () => {
     setCameraError('');
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      setCameraError(
+        'Webcam access requires HTTPS or http://localhost:5173 (insecure LAN IP URLs block camera access).'
+      );
+      return;
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraError('Webcam API is not supported in this browser.');
       return;
+    }
+
+    if (streamRef.current) {
+      stopCamera();
     }
 
     try {
@@ -691,12 +701,20 @@ export default function RecognizePage() {
       setStatusKey('processing');
       timerRef.current = setInterval(processCurrentFrame, 320);
     } catch (err) {
-      if (err.name === 'NotAllowedError') {
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
         setCameraError(
-          'Camera permission was denied. Allow webcam access in your browser settings to continue.'
+          'Camera permission was denied. Allow webcam access in your browser site settings and click Retry Camera.'
         );
-      } else if (err.name === 'NotFoundError') {
+      } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
         setCameraError('No webcam device detected on this system.');
+      } else if (
+        err.name === 'NotReadableError' ||
+        err.name === 'TrackStartError' ||
+        /in use|busy|allocat/i.test(err.message || '')
+      ) {
+        setCameraError(
+          'Webcam is currently in use by another tab or app (such as another SignSpeak AI tab, Chrome, Brave, Microsoft Teams, or a Python script). Close/stop the camera there and click Retry Camera.'
+        );
       } else {
         setCameraError(`Unable to access webcam: ${err.message}`);
       }
@@ -847,10 +865,20 @@ export default function RecognizePage() {
       {cameraError && (
         <div
           role="alert"
-          className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/40 text-rose-200 text-sm flex items-center gap-3"
+          className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/40 text-rose-200 text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3"
         >
-          <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" aria-hidden="true" />
-          <span>{cameraError}</span>
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{cameraError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={startCamera}
+            className="btn-secondary px-3.5 py-2 text-xs shrink-0"
+          >
+            <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+            Retry Camera
+          </button>
         </div>
       )}
 
