@@ -1,0 +1,15 @@
+# Exclude Python backend, virtual environments, local DBs, and caches from Vercel frontend deployments
+backend/
+venv/
+.venv/
+**/venv/
+**/.venv/
+**/node_modules/
+**/.pytest_cache/
+**/__pycache__/
+docs/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.git/

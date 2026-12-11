@@ -12,4 +12,16 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'three-vendor': ['three', '@react-three/fiber', '@react-three/drei'],
+          'charts-vendor': ['recharts'],
+          'motion-vendor': ['framer-motion'],
+          'router-vendor': ['react-router-dom'],
+        },
+      },
+    },
+  },
 })

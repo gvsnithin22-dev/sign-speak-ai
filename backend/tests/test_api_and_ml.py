@@ -400,3 +400,16 @@ def test_tts_voices_and_validation(client: TestClient):
 
     blank_tr = client.post("/api/translate", json={"text": "   ", "target_lang": "te-IN"})
     assert blank_tr.status_code == 422
+
+
+def test_vercel_cors_preflight_allowed(client: TestClient):
+    """Verify Vercel deployment origins are allowed by CORS middleware."""
+    res = client.options(
+        "/api/health",
+        headers={
+            "Origin": "https://signspeak-ai-demo.vercel.app",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert res.status_code == 200
+    assert res.headers.get("access-control-allow-origin") == "https://signspeak-ai-demo.vercel.app"

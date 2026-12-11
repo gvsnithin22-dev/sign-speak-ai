@@ -155,3 +155,16 @@ npm run build
 ```
 
 For architecture diagrams, linguistic scope notes, and detailed testing documentation, see [docs/architecture.md](docs/architecture.md) and [docs/project_documentation.md](docs/project_documentation.md).
+
+---
+
+## Cloud Deployment (Vercel Frontend + Python Backend)
+
+Because Python computer-vision packages (`opencv-python-headless`, `mediapipe`, `scikit-learn`, `scipy`, `numpy`) exceed Vercel's 500 MB Serverless Function size limit, SignSpeak AI deploys as two decoupled services:
+
+1. **Frontend on Vercel** (`vercel.json` + `.vercelignore`):
+   - Vercel excludes `backend/`, `venv/`, and `node_modules/` via `.vercelignore` and builds only the Vite React SPA (`frontend/dist`, ~1.6 MB).
+   - Add environment variable `VITE_API_BASE_URL` in Vercel (for example `https://signspeak-ai-backend.onrender.com`).
+2. **Backend on Render / Railway / Docker** (`backend/Dockerfile` + `render.yaml`):
+   - Deploy `backend/` using `backend/Dockerfile` or `render.yaml` (`uvicorn main:app --host 0.0.0.0 --port $PORT`).
+   - All AI models (`backend/model/hand_landmarker.task`, `backend/model/gesture_model.pkl`) and neural TTS (`edge-tts`) run in a persistent container with `CORS_ORIGIN_REGEX=https://.*\.vercel\.app`.

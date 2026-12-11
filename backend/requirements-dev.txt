@@ -1,0 +1,4 @@
+-r requirements.txt
+# Use full opencv-python locally if running collect_data.py OpenCV GUI window (cv2.imshow)
+opencv-python>=4.10.0
+pytest>=8.3.0
