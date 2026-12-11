@@ -373,9 +373,17 @@ export default function RecognizePage() {
 
       const boneColor = handIdx === 0 ? '#22d3ee' : '#a78bfa';
       const jointColor = handIdx === 0 ? '#38bdf8' : '#c084fc';
+      const lineW = Math.max(3, width / 160);
+      const tipRadius = Math.max(6, width / 95);
+      const jointRadius = Math.max(4, width / 130);
 
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.shadowColor = boneColor;
+      ctx.shadowBlur = 8;
       ctx.strokeStyle = boneColor;
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = lineW;
       HAND_CONNECTIONS.forEach(([a, b]) => {
         const p1 = pts[a];
         const p2 = pts[b];
@@ -385,14 +393,15 @@ export default function RecognizePage() {
         ctx.lineTo(p2.x * width, p2.y * height);
         ctx.stroke();
       });
+      ctx.restore();
 
       pts.forEach((pt, idx) => {
         const isTip = idx === 4 || idx === 8 || idx === 12 || idx === 16 || idx === 20;
         ctx.beginPath();
-        ctx.arc(pt.x * width, pt.y * height, isTip ? 5 : 3.5, 0, Math.PI * 2);
+        ctx.arc(pt.x * width, pt.y * height, isTip ? tipRadius : jointRadius, 0, Math.PI * 2);
         ctx.fillStyle = isTip ? '#ffffff' : jointColor;
         ctx.fill();
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 2;
         ctx.strokeStyle = '#040814';
         ctx.stroke();
       });
@@ -881,7 +890,7 @@ export default function RecognizePage() {
               />
               <canvas
                 ref={overlayCanvasRef}
-                className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                className="absolute inset-0 z-10 w-full h-full object-contain pointer-events-none"
                 aria-hidden="true"
               />
               <canvas ref={captureCanvasRef} className="hidden" aria-hidden="true" />

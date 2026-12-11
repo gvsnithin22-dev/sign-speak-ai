@@ -38,6 +38,7 @@ COORDS_PER_LANDMARK = 3
 SINGLE_HAND_DIM = NUM_LANDMARKS_PER_HAND * COORDS_PER_LANDMARK  # 63
 FEATURE_DIM = SINGLE_HAND_DIM * 2  # 126 (Left slot + Right slot)
 DEFAULT_CONFIDENCE_THRESHOLD = float(os.getenv("SIGN_CONFIDENCE_THRESHOLD", "0.60"))
+DEFAULT_MEDIAPIPE_CONFIDENCE = float(os.getenv("MEDIAPIPE_MIN_CONFIDENCE", "0.35"))
 
 # Standard 21-point MediaPipe hand bone connections for OpenCV visualization
 HAND_CONNECTIONS: List[Tuple[int, int]] = [
@@ -187,7 +188,7 @@ class HandLandmarkDetector:
         self,
         task_path: Path = DEFAULT_HAND_TASK_PATH,
         num_hands: int = 2,
-        min_detection_confidence: float = 0.5,
+        min_detection_confidence: float = DEFAULT_MEDIAPIPE_CONFIDENCE,
     ) -> None:
         self.task_path = ensure_hand_landmarker_task(task_path)
         options = mp_vision.HandLandmarkerOptions(
