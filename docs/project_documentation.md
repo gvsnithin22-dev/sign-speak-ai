@@ -54,6 +54,7 @@ All automated checks below were executed on the actual codebase after final edit
 - `test_users_endpoint`: **PASSED** — verifies minimal user creation.
 - `test_landmark_normalization_and_sequence_buffer`: **PASSED** — verifies 63-D wrist-relative scale-invariant normalization and 30-frame/5-frame sliding-window sequence buffering.
 - `test_ml_training_and_evaluation_isolated_tmp`: **PASSED** — verifies `train_model.py` (`group_by_session`), `GestureRecognizer` model loading, and `evaluate_model.py` cross-validation in an isolated temp directory.
+- `test_model_reload_and_prediction_thresholds`: **PASSED** — verifies `POST /api/model/reload`, 2-hand 126-D landmark extraction, `untrained` status when a hand is detected without a trained model, `"Unknown gesture."` below confidence threshold, and `"Recognition successful."` above threshold.
 
 ### Frontend Production Build (`npm run build`)
 - `vite build`: **PASSED** — 2,937 modules transformed and bundled into `frontend/dist/` with zero compilation errors.

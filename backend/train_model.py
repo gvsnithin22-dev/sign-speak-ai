@@ -109,9 +109,20 @@ def train_and_save(
     model_path: Path = DEFAULT_MODEL_PATH,
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
     n_estimators: int = 200,
+    min_samples_per_class: int = 2,
 ) -> Dict[str, object]:
     """Train Random Forest classifier and save model bundle to disk."""
     X, y, sessions = load_dataset(dataset_path)
+
+    # Filter out stray/accidental classes that have too few samples to split reliably
+    unique_labels, counts = np.unique(y, return_counts=True)
+    valid_labels = {lbl for lbl, cnt in zip(unique_labels, counts) if int(cnt) >= min_samples_per_class}
+    if len(valid_labels) < len(unique_labels):
+        skipped = [str(lbl) for lbl in unique_labels if lbl not in valid_labels]
+        print(f"[INFO] Skipping classes with fewer than {min_samples_per_class} samples: {skipped}")
+        mask = np.isin(y, list(valid_labels))
+        X, y, sessions = X[mask], y[mask], sessions[mask]
+
     X_train, X_test, y_train, y_test, split_mode = split_train_test(X, y, sessions)
 
     if split_mode == "stratified_single_session_warning":

@@ -27,6 +27,45 @@ export async function fetchLabels() {
   return handleResponse(res);
 }
 
+export async function reloadModel() {
+  const res = await fetch(`${API_BASE}/model/reload`, {
+    method: 'POST',
+  });
+  return handleResponse(res);
+}
+
+export async function fetchDatasetStats() {
+  const res = await fetch(`${API_BASE}/dataset/stats`);
+  return handleResponse(res);
+}
+
+export async function recordDatasetSample(imageBlob, label, sessionId) {
+  const formData = new FormData();
+  formData.append('file', imageBlob, 'sample.jpg');
+  formData.append('label', label);
+  formData.append('session_id', sessionId);
+
+  const res = await fetch(`${API_BASE}/dataset/sample`, {
+    method: 'POST',
+    body: formData,
+  });
+  return handleResponse(res);
+}
+
+export async function trainGestureModel() {
+  const res = await fetch(`${API_BASE}/model/train`, {
+    method: 'POST',
+  });
+  return handleResponse(res);
+}
+
+export async function deleteDatasetClass(label) {
+  const res = await fetch(`${API_BASE}/dataset/class/${encodeURIComponent(label)}`, {
+    method: 'DELETE',
+  });
+  return handleResponse(res);
+}
+
 export async function predictFrame(imageBlob, saveHistory = false) {
   const formData = new FormData();
   formData.append('file', imageBlob, 'frame.jpg');
@@ -71,5 +110,32 @@ export async function submitFeedback(payload) {
 
 export async function fetchFeedback(limit = 20) {
   const res = await fetch(`${API_BASE}/feedback?limit=${limit}`);
+  return handleResponse(res);
+}
+
+export async function fetchNeuralTtsVoices() {
+  const res = await fetch(`${API_BASE}/tts/voices`);
+  return handleResponse(res);
+}
+
+export async function synthesizeSpeechBlob({ text, lang = 'en-IN', voice = null, rate = 1.0 }) {
+  const res = await fetch(`${API_BASE}/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, lang, voice, rate }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(errText || `HTTP ${res.status}`);
+  }
+  return res.blob();
+}
+
+export async function translateText(text, targetLang = 'en-IN', sourceLang = 'auto') {
+  const res = await fetch(`${API_BASE}/translate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, target_lang: targetLang, source_lang: sourceLang }),
+  });
   return handleResponse(res);
 }

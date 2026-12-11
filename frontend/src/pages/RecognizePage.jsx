@@ -12,6 +12,16 @@ import {
   ShieldCheck,
   Sparkles,
   Plus,
+  FlipHorizontal,
+  BookOpen,
+  Languages,
+  Brain,
+  CircleDot,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Check,
+  X,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -22,11 +32,24 @@ import {
   Tooltip,
 } from 'recharts';
 import {
+  deleteDatasetClass,
+  fetchDatasetStats,
   fetchHealth,
   fetchHistory,
   predictFrame,
+  recordDatasetSample,
+  reloadModel,
   saveHistoryEntry,
+  trainGestureModel,
+  translateText,
 } from '../services/api';
+import {
+  ISL_SIGNS,
+  SUPPORTED_LANGUAGES,
+  formatSignsMessage,
+  getSignTranslation,
+  translateSignText,
+} from '../data/islSigns';
 import { useSpeechSynthesis } from '../hooks/useSpeechSynthesis';
 
 const HAND_CONNECTIONS = [
@@ -65,6 +88,26 @@ const STATUS_BADGES = {
   },
 };
 
+const SCRIPT_PATTERNS = {
+  'hi-IN': /[\u0900-\u097F]/,
+  'mr-IN': /[\u0900-\u097F]/,
+  'te-IN': /[\u0C00-\u0C7F]/,
+  'ta-IN': /[\u0B80-\u0BFF]/,
+  'kn-IN': /[\u0C80-\u0CFF]/,
+  'ml-IN': /[\u0D00-\u0D7F]/,
+  'bn-IN': /[\u0980-\u09FF]/,
+};
+
+function needsScriptTranslation(text, langCode) {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return false;
+  if (langCode === 'en-IN') {
+    return /[\u0900-\u0D7F]/.test(trimmed);
+  }
+  const expected = SCRIPT_PATTERNS[langCode];
+  return expected ? !expected.test(trimmed) : false;
+}
+
 export default function RecognizePage() {
   const videoRef = useRef(null);
   const captureCanvasRef = useRef(null);
@@ -90,29 +133,58 @@ export default function RecognizePage() {
   });
 
   const [outputText, setOutputText] = useState('');
+  const [recognizedSigns, setRecognizedSigns] = useState([]);
+  const [translating, setTranslating] = useState(false);
   const [autoAppend, setAutoAppend] = useState(true);
-  const [autoSpeak, setAutoSpeak] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(true);
+  const [mirrorCamera, setMirrorCamera] = useState(true);
+  const [reloadingModel, setReloadingModel] = useState(false);
   const [consentSaveHistory, setConsentSaveHistory] = useState(false);
   const [recentHistory, setRecentHistory] = useState([]);
   const [confidenceSeries, setConfidenceSeries] = useState([]);
+  const [copiedMessage, setCopiedMessage] = useState(false);
+
+  // In-browser real webcam sample collection & training state
+  const [trainerOpen, setTrainerOpen] = useState(false);
+  const [datasetStats, setDatasetStats] = useState({ total_samples: 0, classes: [], ready_to_train: false });
+  const [trainLabel, setTrainLabel] = useState('NAMASTE');
+  const [capturingSamples, setCapturingSamples] = useState(false);
+  const [captureProgress, setCaptureProgress] = useState({ collected: 0, target: 25 });
+  const [trainingModel, setTrainingModel] = useState(false);
+  const [trainerFeedback, setTrainerFeedback] = useState(null);
+  const captureCancelRef = useRef(false);
 
   const {
     isSupported: ttsSupported,
     voices,
+    neuralVoicesForLang,
+    matchingVoices,
+    hasNativeVoice,
     selectedVoiceURI,
     setSelectedVoiceURI,
+    selectedLang,
+    changeLanguage,
     rate,
     setRate,
     isSpeaking,
+    speechError,
     speak,
     stop: stopSpeech,
   } = useSpeechSynthesis();
 
   const loadBackendState = useCallback(async () => {
     try {
-      const [h, hist] = await Promise.all([fetchHealth(), fetchHistory(15)]);
+      const [h, hist, stats] = await Promise.all([
+        fetchHealth(),
+        fetchHistory(15),
+        fetchDatasetStats().catch(() => ({ total_samples: 0, classes: [], ready_to_train: false })),
+      ]);
       setHealth(h);
       setRecentHistory(hist.items || []);
+      setDatasetStats(stats);
+      if (!h.model_available) {
+        setTrainerOpen(true);
+      }
       setBackendError('');
     } catch (err) {
       setBackendError(
@@ -120,6 +192,161 @@ export default function RecognizePage() {
       );
     }
   }, []);
+
+  const handleReloadModel = async () => {
+    setReloadingModel(true);
+    try {
+      await reloadModel();
+      await loadBackendState();
+    } catch (err) {
+      setBackendError(`Failed to reload model: ${err.message}`);
+    } finally {
+      setReloadingModel(false);
+    }
+  };
+
+  const handleDeleteDatasetClass = async (labelToDelete) => {
+    try {
+      const updated = await deleteDatasetClass(labelToDelete);
+      setDatasetStats(updated);
+      setTrainerFeedback({
+        type: 'info',
+        text: `Removed "${labelToDelete}" samples from dataset.`,
+      });
+    } catch (err) {
+      setTrainerFeedback({
+        type: 'error',
+        text: `Failed to remove "${labelToDelete}": ${err.message}`,
+      });
+    }
+  };
+
+  const resolveScriptTranslation = useCallback(async (text, langCode) => {
+    const trimmed = (text || '').trim();
+    if (!trimmed) return '';
+    try {
+      const res = await translateText(trimmed, langCode);
+      if (res?.translated_text) return res.translated_text;
+    } catch {
+      // Fallback to local ISL phrase translation if offline
+    }
+    return translateSignText(trimmed, langCode);
+  }, []);
+
+  const handleLanguageSwitch = useCallback(
+    async (newLangCode) => {
+      changeLanguage(newLangCode);
+
+      if (recognizedSigns.length > 0) {
+        const knownSet = new Set(ISL_SIGNS.map((s) => s.label.toUpperCase()));
+        const allKnown = recognizedSigns.every((lbl) => knownSet.has(lbl.toUpperCase()));
+        let translated = formatSignsMessage(recognizedSigns, newLangCode);
+
+        if (!allKnown) {
+          setTranslating(true);
+          try {
+            const parts = await Promise.all(
+              recognizedSigns.map(async (lbl) => {
+                if (knownSet.has(lbl.toUpperCase())) {
+                  return getSignTranslation(lbl, newLangCode).text;
+                }
+                return resolveScriptTranslation(lbl.replace(/_/g, ' ').toLowerCase(), newLangCode);
+              })
+            );
+            translated = parts.filter(Boolean).join(' ');
+          } finally {
+            setTranslating(false);
+          }
+        }
+
+        setOutputText(translated);
+        if (autoSpeak && translated) {
+          speak(translated, { force: true, langOverride: newLangCode });
+        }
+        return;
+      }
+
+      if (outputText.trim()) {
+        setTranslating(true);
+        let translated = outputText.trim();
+        try {
+          translated = await resolveScriptTranslation(translated, newLangCode);
+        } finally {
+          setTranslating(false);
+        }
+        setOutputText(translated);
+        if (autoSpeak && translated) {
+          speak(translated, { force: true, langOverride: newLangCode });
+        }
+        return;
+      }
+
+      if (prediction.label) {
+        const known = ISL_SIGNS.some((s) => s.label.toUpperCase() === prediction.label.toUpperCase());
+        let translated = getSignTranslation(prediction.label, newLangCode).text;
+        if (!known) {
+          setTranslating(true);
+          try {
+            translated = await resolveScriptTranslation(prediction.label.replace(/_/g, ' ').toLowerCase(), newLangCode);
+          } finally {
+            setTranslating(false);
+          }
+        }
+        setOutputText(translated);
+        if (autoSpeak && translated) {
+          speak(translated, { force: true, langOverride: newLangCode });
+        }
+      }
+    },
+    [autoSpeak, changeLanguage, outputText, prediction.label, recognizedSigns, resolveScriptTranslation, speak]
+  );
+
+  const handlePlayVoiceMessage = useCallback(async () => {
+    if (recognizedSigns.length > 0) {
+      const msg = outputText.trim() || formatSignsMessage(recognizedSigns, selectedLang);
+      speak(msg, { force: true, langOverride: selectedLang });
+      return;
+    }
+
+    const raw = outputText.trim();
+    if (!raw) return;
+
+    let textToSpeak = raw;
+    if (needsScriptTranslation(raw, selectedLang)) {
+      setTranslating(true);
+      try {
+        textToSpeak = await resolveScriptTranslation(raw, selectedLang);
+        setOutputText(textToSpeak);
+      } finally {
+        setTranslating(false);
+      }
+    }
+    speak(textToSpeak, { force: true, langOverride: selectedLang });
+  }, [outputText, recognizedSigns, resolveScriptTranslation, selectedLang, speak]);
+
+  const appendSignInput = useCallback(
+    (label, { speakWord = false } = {}) => {
+      if (!label) return;
+      const translatedText = getSignTranslation(label, selectedLang).text;
+      setRecognizedSigns((prev) => [...prev, label]);
+      setOutputText((prev) => (prev ? `${prev} ${translatedText}` : translatedText));
+      if (speakWord) {
+        speak(translatedText, { cooldownMs: 3200 });
+      }
+    },
+    [selectedLang, speak]
+  );
+
+  const handleCopyMessage = async () => {
+    if (!outputText.trim() || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(outputText.trim());
+      setCopiedMessage(true);
+      setTimeout(() => setCopiedMessage(false), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
 
   useEffect(() => {
     loadBackendState();
@@ -197,27 +424,114 @@ export default function RecognizePage() {
     }));
   }, [drawLandmarks]);
 
-  const processCurrentFrame = useCallback(async () => {
+  const captureFrameBlob = useCallback(async () => {
     const video = videoRef.current;
     const captureCanvas = captureCanvasRef.current;
-    if (!video || !captureCanvas || video.readyState < 2 || inFlightRef.current) {
+    if (!video || !captureCanvas || video.readyState < 2) {
+      return null;
+    }
+
+    const targetW = 640;
+    const targetH = video.videoWidth
+      ? Math.round((targetW * video.videoHeight) / video.videoWidth)
+      : 480;
+    captureCanvas.width = targetW;
+    captureCanvas.height = targetH;
+    const ctx = captureCanvas.getContext('2d');
+    ctx.save();
+    if (mirrorCamera) {
+      ctx.translate(targetW, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+    ctx.restore();
+
+    return new Promise((resolve) => captureCanvas.toBlob(resolve, 'image/jpeg', 0.82));
+  }, [mirrorCamera]);
+
+  const handleCaptureGestureSamples = async () => {
+    const cleanLabel = trainLabel.trim().toUpperCase();
+    if (!cleanLabel) {
+      setTrainerFeedback({ type: 'error', text: 'Enter a gesture label (e.g., NAMASTE, HELLO, YES).' });
       return;
     }
+    if (!cameraActive) {
+      setTrainerFeedback({ type: 'error', text: 'Click "Start Camera" first so we can capture real hand landmarks.' });
+      return;
+    }
+
+    const target = 25;
+    const sessionId = `web_${Date.now()}`;
+    captureCancelRef.current = false;
+    setCapturingSamples(true);
+    setCaptureProgress({ collected: 0, target });
+    setTrainerFeedback({ type: 'info', text: `Hold "${cleanLabel}" steadily in front of the camera...` });
+
+    let collected = 0;
+    let attempts = 0;
+    const maxAttempts = 70;
+
+    try {
+      while (collected < target && attempts < maxAttempts && !captureCancelRef.current) {
+        attempts += 1;
+        const blob = await captureFrameBlob();
+        if (blob) {
+          const res = await recordDatasetSample(blob, cleanLabel, sessionId);
+          if (res.saved) {
+            collected += 1;
+            setCaptureProgress({ collected, target });
+          }
+        }
+        await new Promise((r) => setTimeout(r, 140));
+      }
+
+      const stats = await fetchDatasetStats();
+      setDatasetStats(stats);
+      if (collected > 0) {
+        setTrainerFeedback({
+          type: 'success',
+          text: `Captured ${collected} real samples for "${cleanLabel}". Record at least 2 different gestures to train.`,
+        });
+      } else {
+        setTrainerFeedback({
+          type: 'error',
+          text: 'No hand was detected during capture. Ensure good lighting and keep your hand inside the camera frame.',
+        });
+      }
+    } catch (err) {
+      setTrainerFeedback({ type: 'error', text: `Capture failed: ${err.message}` });
+    } finally {
+      setCapturingSamples(false);
+    }
+  };
+
+  const handleTrainModelNow = async () => {
+    setTrainingModel(true);
+    setTrainerFeedback(null);
+    try {
+      const res = await trainGestureModel();
+      await loadBackendState();
+      setTrainerFeedback({
+        type: 'success',
+        text: `${res.message} (${res.split_strategy}) — Ready to translate hand gestures into voice!`,
+      });
+    } catch (err) {
+      setTrainerFeedback({ type: 'error', text: `Training failed: ${err.message}` });
+    } finally {
+      setTrainingModel(false);
+    }
+  };
+
+  const processCurrentFrame = useCallback(async () => {
+    if (inFlightRef.current) return;
+    const video = videoRef.current;
+    if (!video || video.readyState < 2) return;
 
     inFlightRef.current = true;
     setStatusKey((prev) => (prev === 'camera_off' ? 'processing' : prev));
 
     try {
-      const targetW = 640;
-      const targetH = 480;
-      captureCanvas.width = targetW;
-      captureCanvas.height = targetH;
-      const ctx = captureCanvas.getContext('2d');
-      ctx.drawImage(video, 0, 0, targetW, targetH);
-
-      const blob = await new Promise((resolve) =>
-        captureCanvas.toBlob(resolve, 'image/jpeg', 0.82)
-      );
+      const blob = await captureFrameBlob();
       if (!blob) return;
 
       const result = await predictFrame(blob, false);
@@ -316,12 +630,15 @@ export default function RecognizePage() {
         stabilityRef.current.lastAppended = result.label;
         stabilityRef.current.lastAppendedAt = now;
 
+        const translatedText = getSignTranslation(result.label, selectedLang).text;
+
         if (autoAppend) {
-          setOutputText((prev) => (prev ? `${prev} ${result.label}` : result.label));
+          setRecognizedSigns((prev) => [...prev, result.label]);
+          setOutputText((prev) => (prev ? `${prev} ${translatedText}` : translatedText));
         }
 
         if (autoSpeak) {
-          speak(result.label, { cooldownMs: 3200 });
+          speak(translatedText, { cooldownMs: 3200 });
         }
 
         if (consentSaveHistory) {
@@ -342,7 +659,7 @@ export default function RecognizePage() {
     } finally {
       inFlightRef.current = false;
     }
-  }, [autoAppend, autoSpeak, consentSaveHistory, drawLandmarks, speak]);
+  }, [autoAppend, autoSpeak, captureFrameBlob, consentSaveHistory, drawLandmarks, selectedLang, speak]);
 
   const startCamera = async () => {
     setCameraError('');
@@ -395,10 +712,17 @@ export default function RecognizePage() {
   const statusMeta = STATUS_BADGES[statusKey] || STATUS_BADGES.camera_off;
   const confidencePercent = Math.round((prediction.confidence || 0) * 100);
 
-  const selectedVoiceObj = useMemo(
-    () => voices.find((v) => v.voiceURI === selectedVoiceURI),
-    [voices, selectedVoiceURI]
+  const activeLangMeta = useMemo(
+    () => SUPPORTED_LANGUAGES.find((l) => l.code === selectedLang) || SUPPORTED_LANGUAGES[0],
+    [selectedLang]
   );
+
+  const matchedSignTranslation = useMemo(() => {
+    if (!prediction.label) return null;
+    return getSignTranslation(prediction.label, selectedLang);
+  }, [prediction.label, selectedLang]);
+
+  const matchedSignInfo = matchedSignTranslation?.sign || null;
 
   return (
     <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-8">
@@ -461,24 +785,52 @@ export default function RecognizePage() {
       {health && !health.model_available && (
         <div
           role="status"
-          className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-sm flex items-start gap-3"
+          className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3"
         >
-          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            <p className="font-semibold">
-              AI model not trained. Please collect data and train the model.
-            </p>
-            <p className="text-amber-300/90 mt-0.5">
-              Hand landmark detection still runs live so you can verify camera framing. Run{' '}
-              <code className="font-mono bg-slate-900 px-1.5 py-0.5 rounded">
-                python collect_data.py
-              </code>{' '}
-              and{' '}
-              <code className="font-mono bg-slate-900 px-1.5 py-0.5 rounded">
-                python train_model.py
-              </code>{' '}
-              inside <code className="font-mono">backend/</code> to enable real ML predictions.
-            </p>
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <div>
+              <p className="font-semibold">
+                AI model not trained. Please collect data and train the model.
+              </p>
+              <p className="text-amber-300/90 mt-0.5">
+                Hand landmark detection still runs live so you can verify camera framing. Use the{' '}
+                <strong className="text-amber-100">Live Gesture Trainer</strong> below right in your browser, or run{' '}
+                <code className="font-mono bg-slate-900 px-1.5 py-0.5 rounded">
+                  python collect_data.py
+                </code>{' '}
+                and{' '}
+                <code className="font-mono bg-slate-900 px-1.5 py-0.5 rounded">
+                  python train_model.py
+                </code>{' '}
+                inside <code className="font-mono">backend/</code> to enable real ML predictions.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setTrainerOpen(true);
+                document.getElementById('live-gesture-trainer')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              }}
+              className="btn-primary px-3.5 py-2 text-xs"
+            >
+              <Brain className="w-3.5 h-3.5" aria-hidden="true" />
+              Train in Browser
+            </button>
+            <button
+              type="button"
+              onClick={handleReloadModel}
+              disabled={reloadingModel}
+              className="btn-secondary px-3.5 py-2 text-xs"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${reloadingModel ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {reloadingModel ? 'Checking...' : 'Reload Model'}
+            </button>
           </div>
         </div>
       )}
@@ -522,12 +874,14 @@ export default function RecognizePage() {
                 ref={videoRef}
                 playsInline
                 muted
-                className={`w-full h-full object-cover ${cameraActive ? 'block' : 'hidden'}`}
+                className={`w-full h-full object-contain ${
+                  mirrorCamera ? 'scale-x-[-1]' : ''
+                } ${cameraActive ? 'block' : 'hidden'}`}
                 aria-label="Live webcam preview for sign language recognition"
               />
               <canvas
                 ref={overlayCanvasRef}
-                className="absolute inset-0 w-full h-full pointer-events-none"
+                className="absolute inset-0 w-full h-full object-contain pointer-events-none"
                 aria-hidden="true"
               />
               <canvas ref={captureCanvasRef} className="hidden" aria-hidden="true" />
@@ -563,7 +917,20 @@ export default function RecognizePage() {
             </div>
 
             {/* Privacy & Recognition Toggles */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 pt-1">
+              <label className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-950/60 border border-slate-800 cursor-pointer text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={mirrorCamera}
+                  onChange={(e) => setMirrorCamera(e.target.checked)}
+                  className="rounded border-slate-600 text-cyan-500 focus:ring-cyan-400"
+                />
+                <span className="flex items-center gap-1">
+                  <FlipHorizontal className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+                  Mirror webcam
+                </span>
+              </label>
+
               <label className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-950/60 border border-slate-800 cursor-pointer text-xs text-slate-300">
                 <input
                   type="checkbox"
@@ -597,6 +964,172 @@ export default function RecognizePage() {
                 </span>
               </label>
             </div>
+          </div>
+
+          {/* Live Webcam Sample Collector & Model Trainer */}
+          <div id="live-gesture-trainer" className="glass-card p-5 space-y-4 border-violet-500/25">
+            <button
+              type="button"
+              onClick={() => setTrainerOpen((prev) => !prev)}
+              className="w-full flex items-center justify-between text-left"
+              aria-expanded={trainerOpen}
+            >
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-violet-500/15 border border-violet-500/30 flex items-center justify-center text-violet-300">
+                  <Brain className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div>
+                  <h2 className="font-display font-semibold text-base text-white">
+                    Live Gesture Trainer (Webcam → ML → Voice)
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Record real hand landmarks from your webcam and train the Random Forest model right here.
+                  </p>
+                </div>
+              </div>
+              {trainerOpen ? (
+                <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+              )}
+            </button>
+
+            {trainerOpen && (
+              <div className="space-y-4 pt-2 border-t border-slate-800/80">
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="flex-1">
+                    <label
+                      htmlFor="train-label-input"
+                      className="block text-xs font-medium text-slate-400 mb-1"
+                    >
+                      Gesture Label (Preset or Custom)
+                    </label>
+                    <div className="flex gap-2">
+                      <select
+                        aria-label="Choose ISL gesture preset"
+                        value={ISL_SIGNS.some((s) => s.label === trainLabel) ? trainLabel : ''}
+                        onChange={(e) => {
+                          if (e.target.value) setTrainLabel(e.target.value);
+                        }}
+                        className="rounded-xl bg-slate-950 border border-slate-700/80 px-3 py-2 text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"
+                      >
+                        <option value="">Presets...</option>
+                        {ISL_SIGNS.filter((s) => !s.gestureType.includes('Dynamic')).map((s) => (
+                          <option key={s.id} value={s.label}>
+                            {s.label} — {s.title}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        id="train-label-input"
+                        type="text"
+                        value={trainLabel}
+                        onChange={(e) => setTrainLabel(e.target.value.toUpperCase())}
+                        placeholder="e.g. NAMASTE"
+                        className="flex-1 rounded-xl bg-slate-950 border border-slate-700/80 px-3 py-2 text-xs font-mono text-white focus:border-cyan-400 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-end gap-2">
+                    {!capturingSamples ? (
+                      <button
+                        type="button"
+                        onClick={handleCaptureGestureSamples}
+                        disabled={trainingModel}
+                        className="btn-secondary px-4 py-2 text-xs"
+                      >
+                        <CircleDot className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                        Capture 25 Samples
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          captureCancelRef.current = true;
+                        }}
+                        className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 text-white"
+                      >
+                        Stop ({captureProgress.collected}/{captureProgress.target})
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleTrainModelNow}
+                      disabled={!datasetStats.ready_to_train || capturingSamples || trainingModel}
+                      className="btn-primary px-4 py-2 text-xs"
+                    >
+                      {trainingModel ? 'Training...' : 'Train Model Now'}
+                    </button>
+                  </div>
+                </div>
+
+                {trainerFeedback && (
+                  <div
+                    role="status"
+                    className={`p-3 rounded-xl border text-xs ${
+                      trainerFeedback.type === 'success'
+                        ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-200'
+                        : trainerFeedback.type === 'error'
+                        ? 'bg-rose-500/10 border-rose-500/40 text-rose-200'
+                        : 'bg-sky-500/10 border-sky-500/40 text-sky-200'
+                    }`}
+                  >
+                    {trainerFeedback.text}
+                  </div>
+                )}
+
+                {datasetStats.classes?.length > 0 ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-2">
+                      {datasetStats.classes.map((cls) => {
+                        const tooFew = cls.samples < 10;
+                        return (
+                          <span
+                            key={cls.label}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border text-xs font-mono text-slate-200 ${
+                              tooFew ? 'border-amber-500/40' : 'border-slate-800'
+                            }`}
+                          >
+                            <span className="text-cyan-300 font-semibold">{cls.label}</span>
+                            <span className={tooFew ? 'text-amber-300' : 'text-slate-400'}>
+                              {cls.samples} samples ({cls.sessions}s)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDatasetClass(cls.label)}
+                              className="ml-0.5 text-slate-500 hover:text-rose-400 transition-colors"
+                              aria-label={`Remove ${cls.label} samples`}
+                              title={`Remove ${cls.label} samples`}
+                            >
+                              <X className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                    {!datasetStats.ready_to_train ? (
+                      <p className="text-xs text-amber-300">
+                        {datasetStats.classes.filter((c) => c.samples >= 10).length} of 2+ trainable gesture classes recorded (need 10+ samples each). Capture another gesture to unlock &ldquo;Train Model Now&rdquo;.
+                      </p>
+                    ) : !health?.model_available ? (
+                      <p className="text-xs text-emerald-300 font-medium">
+                        Dataset ready! Click &ldquo;Train Model Now&rdquo; to enable live recognition and speech.
+                      </p>
+                    ) : (
+                      <p className="text-xs text-slate-400">
+                        Tip: Click &ldquo;Train Model Now&rdquo; anytime after capturing new gestures to update the active model.
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    No samples collected yet. Start the camera, capture 25 samples for at least 2 different ISL gestures (e.g., NAMASTE and HELLO), then click &ldquo;Train Model Now&rdquo;.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Real-Time Confidence Timeline */}
@@ -666,18 +1199,21 @@ export default function RecognizePage() {
             <div className="p-5 rounded-2xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-4">
               <div>
                 <p className="font-display text-3xl sm:text-4xl font-bold text-white tracking-tight">
-                  {prediction.label || '—'}
+                  {matchedSignTranslation ? matchedSignTranslation.text : '—'}
                 </p>
+                {prediction.label &&
+                  matchedSignTranslation &&
+                  matchedSignTranslation.text.toUpperCase() !== prediction.label.toUpperCase() && (
+                    <p className="text-xs font-mono text-cyan-300 mt-0.5">
+                      ISL Gloss: {prediction.label}
+                    </p>
+                  )}
                 <p className="text-xs text-slate-400 mt-1">{prediction.message}</p>
               </div>
               {prediction.label && (
                 <button
                   type="button"
-                  onClick={() =>
-                    setOutputText((prev) =>
-                      prev ? `${prev} ${prediction.label}` : prediction.label
-                    )
-                  }
+                  onClick={() => appendSignInput(prediction.label, { speakWord: autoSpeak })}
                   className="btn-secondary px-3 py-2 text-xs"
                   title="Append current sign to text output"
                 >
@@ -686,6 +1222,27 @@ export default function RecognizePage() {
                 </button>
               )}
             </div>
+
+            {health?.supported_labels?.length > 0 && (
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-medium text-slate-400">
+                  Selected / Active Sign Input (tap to add to message):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {health.supported_labels.map((lbl) => (
+                    <button
+                      key={lbl}
+                      type="button"
+                      onClick={() => appendSignInput(lbl, { speakWord: autoSpeak })}
+                      className="px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-700/80 hover:border-cyan-400/60 text-xs text-cyan-200 transition-colors"
+                    >
+                      + {getSignTranslation(lbl, selectedLang).text}
+                      <span className="ml-1 text-[10px] font-mono text-slate-500">({lbl})</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Confidence Bar */}
             <div className="space-y-1.5">
@@ -702,89 +1259,258 @@ export default function RecognizePage() {
                 />
               </div>
             </div>
+
+            {/* Gesture Meaning & Description */}
+            {prediction.label && (
+              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/90 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-300">
+                    <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                    {matchedSignInfo ? matchedSignInfo.title : prediction.label}
+                  </span>
+                  {matchedSignInfo && (
+                    <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300">
+                      {matchedSignInfo.handedness}
+                    </span>
+                  )}
+                </div>
+                {matchedSignInfo ? (
+                  <>
+                    <p className="text-slate-200 font-medium">
+                      {matchedSignTranslation?.meaning || matchedSignInfo.meaning}
+                    </p>
+                    <p className="text-slate-400 leading-relaxed">
+                      {matchedSignInfo.description}
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-slate-400">
+                    Custom trained ISL gesture recognized by the Random Forest model.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* Text Output & Speech Synthesis */}
+          {/* Text & Voice Message Output */}
           <div className="glass-card p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="font-display font-semibold text-lg text-white flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-cyan-400" aria-hidden="true" />
-                Text &amp; Speech Output
+                Text &amp; Voice Message Output
               </h2>
-              {isSpeaking && (
-                <span className="text-xs font-mono text-emerald-300 animate-pulse">
-                  Speaking...
+              {translating ? (
+                <span className="text-xs font-mono text-cyan-300 animate-pulse">
+                  Translating script...
                 </span>
-              )}
+              ) : isSpeaking ? (
+                <span className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300">
+                  <span className="flex items-end gap-0.5 h-3" aria-hidden="true">
+                    <span className="w-0.5 h-2 bg-emerald-400 animate-pulse rounded-full" />
+                    <span className="w-0.5 h-3 bg-emerald-300 animate-pulse rounded-full" />
+                    <span className="w-0.5 h-1.5 bg-emerald-400 animate-pulse rounded-full" />
+                  </span>
+                  Playing Voice...
+                </span>
+              ) : null}
             </div>
+
+            {/* Output Language Switcher */}
+            <div className="space-y-1.5">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
+                <Languages className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+                Output &amp; Speech Language
+              </span>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" role="group" aria-label="Select output language">
+                {SUPPORTED_LANGUAGES.map((lang) => {
+                  const active = selectedLang === lang.code;
+                  return (
+                    <button
+                      key={lang.code}
+                      type="button"
+                      onClick={() => handleLanguageSwitch(lang.code)}
+                      className={`px-3 py-2 rounded-xl text-xs font-semibold border transition-all ${
+                        active
+                          ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/60 shadow-sm shadow-cyan-500/15'
+                          : 'bg-slate-950/70 text-slate-300 border-slate-800 hover:border-slate-600'
+                      }`}
+                    >
+                      <span>{lang.nativeLabel}</span>
+                      {lang.nativeLabel !== lang.label && (
+                        <span className="block text-[10px] font-normal text-slate-400">
+                          {lang.label}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {outputText.trim() && (
+              <div className="p-3.5 rounded-xl bg-gradient-to-r from-cyan-950/50 to-violet-950/40 border border-cyan-500/30 space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-cyan-300 font-mono">
+                  <span>VOICE MESSAGE PREVIEW ({activeLangMeta.nativeLabel})</span>
+                  <span>{outputText.trim().split(/\s+/).length} words</span>
+                </div>
+                <p className="text-sm font-medium text-white leading-relaxed break-words">
+                  {outputText.trim()}
+                </p>
+              </div>
+            )}
+
+            {recognizedSigns.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-400 font-mono">Sign Input:</span>
+                {recognizedSigns.map((lbl, idx) => (
+                  <span
+                    key={`${lbl}-${idx}`}
+                    className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 font-mono text-cyan-200"
+                  >
+                    {lbl}
+                  </span>
+                ))}
+              </div>
+            )}
 
             <textarea
               value={outputText}
-              onChange={(e) => setOutputText(e.target.value)}
+              onChange={(e) => {
+                setOutputText(e.target.value);
+                if (!e.target.value.trim()) {
+                  setRecognizedSigns([]);
+                }
+              }}
               rows={3}
-              placeholder="Recognized signs appear here. You can also edit or type text to test Text-to-Speech..."
+              placeholder={`Recognized signs appear as a text & voice message in ${activeLangMeta.label} (${activeLangMeta.nativeLabel}) here...`}
               aria-label="Recognized sign language text output"
               className="w-full rounded-xl bg-slate-950/80 border border-slate-700/80 p-3.5 text-sm text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
             />
 
-            <div className="flex flex-wrap gap-2.5">
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => speak(outputText, { force: true })}
-                disabled={!ttsSupported || !outputText.trim()}
+                onClick={handlePlayVoiceMessage}
+                disabled={!ttsSupported || translating || (!outputText.trim() && recognizedSigns.length === 0)}
                 className="btn-primary px-4 py-2.5 text-sm"
               >
                 <Volume2 className="w-4 h-4" aria-hidden="true" />
-                Speak Text
+                {translating ? 'Translating...' : 'Play Voice Message'}
               </button>
               <button
                 type="button"
                 onClick={stopSpeech}
                 disabled={!ttsSupported || !isSpeaking}
-                className="btn-secondary px-4 py-2.5 text-sm"
+                className="btn-secondary px-3.5 py-2.5 text-sm"
               >
                 <VolumeX className="w-4 h-4" aria-hidden="true" />
-                Stop Speech
+                Stop
               </button>
               <button
                 type="button"
-                onClick={() => setOutputText('')}
-                disabled={!outputText}
-                className="btn-secondary px-4 py-2.5 text-sm text-rose-300 hover:border-rose-400/50"
+                onClick={handleCopyMessage}
+                disabled={!outputText.trim()}
+                className="btn-secondary px-3.5 py-2.5 text-sm"
+              >
+                {copiedMessage ? (
+                  <>
+                    <Check className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-4 h-4" aria-hidden="true" />
+                    Copy
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOutputText('');
+                  setRecognizedSigns([]);
+                }}
+                disabled={!outputText && recognizedSigns.length === 0}
+                className="btn-secondary px-3.5 py-2.5 text-sm text-rose-300 hover:border-rose-400/50"
               >
                 <Trash2 className="w-4 h-4" aria-hidden="true" />
-                Clear Text
+                Clear
               </button>
             </div>
 
             {/* Voice & Language Settings */}
             <div className="pt-3 border-t border-slate-800/80 space-y-3">
               <div>
-                <label
-                  htmlFor="voice-select"
-                  className="block text-xs font-medium text-slate-400 mb-1"
-                >
-                  Voice &amp; Language ({voices.length} browser voices)
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="voice-select"
+                    className="block text-xs font-medium text-slate-400"
+                  >
+                    Voice ({neuralVoicesForLang.length} Neural · {matchingVoices.length} Browser)
+                  </label>
+                  <span
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                      hasNativeVoice
+                        ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                        : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                    }`}
+                  >
+                    {neuralVoicesForLang.length > 0
+                      ? `${activeLangMeta.code} Neural Ready`
+                      : hasNativeVoice
+                      ? `${activeLangMeta.code} Ready`
+                      : `No ${activeLangMeta.code} Voice`}
+                  </span>
+                </div>
                 <select
                   id="voice-select"
                   value={selectedVoiceURI}
                   onChange={(e) => setSelectedVoiceURI(e.target.value)}
                   className="w-full rounded-xl bg-slate-950 border border-slate-700/80 px-3 py-2 text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"
                 >
-                  {voices.length === 0 ? (
-                    <option value="">Default Browser Voice</option>
+                  {neuralVoicesForLang.length > 0 && (
+                    <optgroup label={`Neural ${activeLangMeta.label} Voices (Recommended)`}>
+                      {neuralVoicesForLang.map((nv) => (
+                        <option key={`neural-${nv.voice}`} value={`neural:${nv.voice}`}>
+                          {nv.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {voices.length === 0 && neuralVoicesForLang.length === 0 ? (
+                    <option value="">Default Browser Voice ({activeLangMeta.code})</option>
                   ) : (
-                    voices.map((voice) => (
-                      <option key={voice.voiceURI} value={voice.voiceURI}>
-                        {voice.name} ({voice.lang})
-                      </option>
-                    ))
+                    <>
+                      {matchingVoices.length > 0 && (
+                        <optgroup label={`Browser ${activeLangMeta.label} Voices`}>
+                          {matchingVoices.map((voice) => (
+                            <option
+                              key={`match-${voice.voiceURI}`}
+                              value={`browser:${voice.voiceURI}`}
+                            >
+                              {voice.name} ({voice.lang})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {voices.length > 0 && (
+                        <optgroup label="Offline Browser Voices">
+                          {voices.map((voice) => (
+                            <option key={voice.voiceURI} value={`browser:${voice.voiceURI}`}>
+                              {voice.name} ({voice.lang})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </>
                   )}
                 </select>
-                {selectedVoiceObj && !selectedVoiceObj.lang.toLowerCase().includes('in') && (
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Note: Standard English voices pronounce English glosses; install an OS Indian language voice pack for Hindi/regional pronunciation.
+                {speechError && (
+                  <p className="text-[11px] text-amber-300/90 mt-1.5">{speechError}</p>
+                )}
+                {!hasNativeVoice && (
+                  <p className="text-[11px] text-amber-300/85 mt-1.5 leading-relaxed">
+                    No native {activeLangMeta.label} ({activeLangMeta.code}) voice detected yet.
                   </p>
                 )}
               </div>

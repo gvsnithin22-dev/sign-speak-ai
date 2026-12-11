@@ -1,14 +1,23 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Search, CheckCircle2, Clock, Info, Hand } from 'lucide-react';
-import { ISL_CATEGORIES, ISL_SIGNS } from '../data/islSigns';
+import { Link } from 'react-router-dom';
+import { Search, CheckCircle2, Clock, Info, Hand, Languages, Volume2, Camera } from 'lucide-react';
+import {
+  ISL_CATEGORIES,
+  ISL_SIGNS,
+  SUPPORTED_LANGUAGES,
+  getSignTranslation,
+} from '../data/islSigns';
 import SignIllustration from '../components/SignIllustration';
 import { fetchLabels } from '../services/api';
+import { useSpeechSynthesis } from '../hooks/useSpeechSynthesis';
 
 export default function LibraryPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [supportedLabels, setSupportedLabels] = useState([]);
   const [modelTrained, setModelTrained] = useState(false);
+
+  const { selectedLang, changeLanguage, speak, isSupported: ttsSupported } = useSpeechSynthesis();
 
   useEffect(() => {
     fetchLabels()
@@ -27,29 +36,59 @@ export default function LibraryPage() {
     return ISL_SIGNS.filter((sign) => {
       const matchesCat =
         selectedCategory === 'All' || sign.category === selectedCategory;
+      const hiText = sign.translations?.hi?.text?.toLowerCase() || '';
+      const teText = sign.translations?.te?.text?.toLowerCase() || '';
       const matchesQuery =
         !q ||
         sign.title.toLowerCase().includes(q) ||
         sign.label.toLowerCase().includes(q) ||
         sign.meaning.toLowerCase().includes(q) ||
-        sign.description.toLowerCase().includes(q);
+        sign.description.toLowerCase().includes(q) ||
+        hiText.includes(q) ||
+        teText.includes(q);
       return matchesCat && matchesQuery;
     });
   }, [searchQuery, selectedCategory]);
 
   return (
     <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
-      <div className="space-y-3">
-        <span className="text-xs font-mono uppercase tracking-widest text-cyan-400">
-          Verified Reference Guide
-        </span>
-        <h1 className="font-display text-3xl sm:text-4xl font-bold text-white">
-          ISL Learning Library
-        </h1>
-        <p className="text-slate-400 max-w-3xl text-sm sm:text-base">
-          Explore verified Indian Sign Language static postures and landmark configurations.
-          Status badges reflect live trained labels reported by the FastAPI ML backend.
-        </p>
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+        <div className="space-y-3">
+          <span className="text-xs font-mono uppercase tracking-widest text-cyan-400">
+            Verified Reference Guide
+          </span>
+          <h1 className="font-display text-3xl sm:text-4xl font-bold text-white">
+            ISL Learning Library
+          </h1>
+          <p className="text-slate-400 max-w-3xl text-sm sm:text-base">
+            Explore verified Indian Sign Language static postures and landmark configurations.
+            Status badges reflect live trained labels reported by the FastAPI ML backend.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Library display language">
+            <Languages className="w-4 h-4 text-cyan-400 shrink-0" aria-hidden="true" />
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <button
+                key={lang.code}
+                type="button"
+                onClick={() => changeLanguage(lang.code)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
+                  selectedLang === lang.code
+                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/50'
+                    : 'bg-slate-900/70 text-slate-300 border-slate-800 hover:text-white'
+                }`}
+              >
+                {lang.nativeLabel}
+              </button>
+            ))}
+          </div>
+          <Link to="/recognize" className="btn-primary px-3.5 py-1.5 text-xs">
+            <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+            Live Translator
+          </Link>
+        </div>
       </div>
 
       {/* Linguistic Accuracy Banner */}
@@ -111,6 +150,7 @@ export default function LibraryPage() {
             const isModelSupported =
               modelTrained && supportedLabels.includes(sign.label.toUpperCase());
             const isDynamic = sign.gestureType.includes('Dynamic');
+            const localized = getSignTranslation(sign.label, selectedLang);
 
             return (
               <article key={sign.id} className="glass-card-hover p-5 flex flex-col gap-4">
@@ -124,6 +164,11 @@ export default function LibraryPage() {
                     <h2 className="font-display text-lg font-bold text-white">
                       {sign.title}
                     </h2>
+                    {selectedLang !== 'en-IN' && (
+                      <p className="text-sm font-semibold text-cyan-300 mt-0.5">
+                        {localized.text}
+                      </p>
+                    )}
                   </div>
 
                   {isDynamic ? (
@@ -154,15 +199,25 @@ export default function LibraryPage() {
                 </div>
 
                 <div className="space-y-1.5 text-sm flex-1">
-                  <p className="text-cyan-200 font-medium">{sign.meaning}</p>
+                  <p className="text-cyan-200 font-medium">{localized.meaning}</p>
                   <p className="text-slate-400 text-xs leading-relaxed">
                     {sign.description}
                   </p>
                 </div>
 
-                <p className="text-[11px] text-slate-500 border-t border-slate-800/80 pt-3">
-                  {sign.referenceNote}
-                </p>
+                <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 pt-3">
+                  <p className="text-[11px] text-slate-500">{sign.referenceNote}</p>
+                  <button
+                    type="button"
+                    onClick={() => speak(localized.text, { force: true })}
+                    disabled={!ttsSupported}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-500/30 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors shrink-0"
+                    title={`Speak "${localized.text}"`}
+                  >
+                    <Volume2 className="w-3 h-3" aria-hidden="true" />
+                    Speak
+                  </button>
+                </div>
               </article>
             );
           })}
